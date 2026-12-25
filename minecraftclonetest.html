@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Minecraft clone test</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #000000;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x000000);
+
+    const camera = new THREE.PerspectiveCamera(
+      50,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      100
+    );
+    camera.position.set(0, 5.2, 9.2);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: false });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+
+    const cubes = [];
+    const width = 1.5;
+    const height = 3.2;
+    const depth = 1.5;
+    const geometry = new THREE.BoxGeometry(width, height, depth);
+    const blackMaterial = new THREE.MeshBasicMaterial({ color: 0x000000 });
+    const normalMaterial = new THREE.MeshNormalMaterial();
+
+    for (let row = -1; row <= 1; row++) {
+      for (let col = -1; col <= 1; col++) {
+        const cube = new THREE.Mesh(geometry, blackMaterial);
+        cube.position.set(col * width, 0, row * depth);
+        scene.add(cube);
+        cubes.push(cube);
+      }
+    }
+
+    const getBufferSize = () => {
+      const pr = Math.min(window.devicePixelRatio, 2);
+      return {
+        pr,
+        w: Math.max(1, Math.floor(window.innerWidth * pr)),
+        h: Math.max(1, Math.floor(window.innerHeight * pr))
+      };
+    };
+
+    let buf = getBufferSize();
+
+    const depthTexture = new THREE.DepthTexture(buf.w, buf.h);
+    depthTexture.type = THREE.UnsignedIntType;
+    depthTexture.minFilter = THREE.NearestFilter;
+    depthTexture.magFilter = THREE.NearestFilter;
+
+    const normalTarget = new THREE.WebGLRenderTarget(buf.w, buf.h, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+      depthTexture,
+      samples: renderer.capabilities.isWebGL2 ? 4 : 0
+    });
+
+    const rtOpts = {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: false
+    };
+
+    const edgeTarget = new THREE.WebGLRenderTarget(buf.w, buf.h, rtOpts);
+    const lineOnlyTarget = new THREE.WebGLRenderTarget(buf.w, buf.h, rtOpts);
+
+    // Pass A: Edge detection on normals + linear depth
+    const EdgeDetectShader = {
+      uniforms: {
+        tNormal: { value: normalTarget.texture },
+        tDepth: { value: depthTexture },
+        resolution: { value: new THREE.Vector2(buf.w, buf.h) },
+        cameraNear: { value: camera.near },
+        cameraFar: { value: camera.far }
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tNormal;
+        uniform sampler2D tDepth;
+        uniform vec2 resolution;
+        uniform float cameraNear;
+        uniform float cameraFar;
+        varying vec2 vUv;
+
+        float readDepth(vec2 uv) {
+          float z = texture2D(tDepth, clamp(uv, 0.0, 1.0)).x;
+          if (z >= 0.999999) return cameraFar;
+          return (cameraNear * cameraFar) / (cameraFar - z * (cameraFar - cameraNear));
+        }
+
+        void main() {
+          vec2 px = 1.0 / resolution;
+
+          vec3 nC = texture2D(tNormal, vUv).rgb;
+          vec3 nN = texture2D(tNormal, clamp(vUv + vec2(0.0,  px.y), 0.0, 1.0)).rgb;
+          vec3 nS = texture2D(tNormal, clamp(vUv + vec2(0.0, -px.y), 0.0, 1.0)).rgb;
+          vec3 nE = texture2D(tNormal, clamp(vUv + vec2( px.x, 0.0), 0.0, 1.0)).rgb;
+          vec3 nW = texture2D(tNormal, clamp(vUv + vec2(-px.x, 0.0), 0.0, 1.0)).rgb;
+
+          float nEdge = max(
+            max(length(nC - nN), length(nC - nS)),
+            max(length(nC - nE), length(nC - nW))
+          );
+
+          float dC = readDepth(vUv);
+          float dN = readDepth(vUv + vec2(0.0,  px.y));
+          float dS = readDepth(vUv + vec2(0.0, -px.y));
+          float dE = readDepth(vUv + vec2( px.x, 0.0));
+          float dW = readDepth(vUv + vec2(-px.x, 0.0));
+
+          float dEdge = max(
+            max(abs(dC - dN), abs(dC - dS)),
+            max(abs(dC - dE), abs(dC - dW))
+          );
+
+          float edge = max(step(0.35, nEdge), step(0.14, dEdge));
+          gl_FragColor = vec4(edge, edge, edge, 1.0);
+        }
+      `
+    };
+
+    // Pass B: Hard dot-rejection — must have BOTH adjacent continuity AND local density
+    const LineFilterShader = {
+      uniforms: {
+        tEdge: { value: edgeTarget.texture },
+        resolution: { value: new THREE.Vector2(buf.w, buf.h) }
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tEdge;
+        uniform vec2 resolution;
+        varying vec2 vUv;
+
+        float E(float dx, float dy) {
+          vec2 uv = clamp(vUv + vec2(dx, dy) / resolution, 0.0, 1.0);
+          return texture2D(tEdge, uv).r;
+        }
+
+        void main() {
+          if (E(0.0, 0.0) < 0.5) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+
+          float areaCount = 0.0;
+          for (int y = -2; y <= 2; y++) {
+            for (int x = -2; x <= 2; x++) {
+              areaCount += E(float(x), float(y));
+            }
+          }
+          if (areaCount < 7.0) {
+            gl_FragColor = vec4(0.0);
+            return;
+          }
+
+          float okH  = E(-1.0,  0.0) * E(1.0,  0.0);
+          float okV  = E( 0.0, -1.0) * E(0.0,  1.0);
+          float okD1 = E(-1.0, -1.0) * E(1.0,  1.0);
+          float okD2 = E(-1.0,  1.0) * E(1.0, -1.0);
+
+          float keep = max(max(okH, okV), max(okD1, okD2));
+          gl_FragColor = vec4(keep, keep, keep, 1.0);
+        }
+      `
+    };
+
+    // Pass C: Post-processing composite (thickens only verified lines)
+    const OutlinePostShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        tLines: { value: lineOnlyTarget.texture },
+        resolution: { value: new THREE.Vector2(buf.w, buf.h) },
+        outlineColor: { value: new THREE.Color(0xffffff) },
+        thickness: { value: 2.0 }
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tDiffuse;
+        uniform sampler2D tLines;
+        uniform vec2 resolution;
+        uniform vec3 outlineColor;
+        uniform float thickness;
+        varying vec2 vUv;
+
+        void main() {
+          vec2 px = 1.0 / resolution;
+          float hit = 0.0;
+
+          for (int y = -2; y <= 2; y++) {
+            for (int x = -2; x <= 2; x++) {
+              vec2 d = vec2(float(x), float(y));
+              if (length(d) <= thickness) {
+                vec2 uv = clamp(vUv + d * px, 0.0, 1.0);
+                hit = max(hit, texture2D(tLines, uv).r);
+              }
+            }
+          }
+
+          vec3 baseColor = texture2D(tDiffuse, vUv).rgb;
+          gl_FragColor = vec4(mix(baseColor, outlineColor, hit), 1.0);
+        }
+      `
+    };
+
+    const quadGeo = new THREE.PlaneGeometry(2, 2);
+    const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+    const edgeScene = new THREE.Scene();
+    const edgeMat = new THREE.ShaderMaterial({
+      uniforms: EdgeDetectShader.uniforms,
+      vertexShader: EdgeDetectShader.vertexShader,
+      fragmentShader: EdgeDetectShader.fragmentShader,
+      depthTest: false,
+      depthWrite: false
+    });
+    edgeScene.add(new THREE.Mesh(quadGeo, edgeMat));
+
+    const lineScene = new THREE.Scene();
+    const lineMat = new THREE.ShaderMaterial({
+      uniforms: LineFilterShader.uniforms,
+      vertexShader: LineFilterShader.vertexShader,
+      fragmentShader: LineFilterShader.fragmentShader,
+      depthTest: false,
+      depthWrite: false
+    });
+    lineScene.add(new THREE.Mesh(quadGeo, lineMat));
+
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+
+    const outlinePass = new ShaderPass(OutlinePostShader);
+    outlinePass.uniforms.tLines.value = lineOnlyTarget.texture;
+    composer.addPass(outlinePass);
+
+    window.addEventListener('resize', () => {
+      buf = getBufferSize();
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(buf.pr);
+      composer.setSize(window.innerWidth, window.innerHeight);
+
+      normalTarget.setSize(buf.w, buf.h);
+      edgeTarget.setSize(buf.w, buf.h);
+      lineOnlyTarget.setSize(buf.w, buf.h);
+
+      edgeMat.uniforms.resolution.value.set(buf.w, buf.h);
+      lineMat.uniforms.resolution.value.set(buf.w, buf.h);
+      outlinePass.uniforms.resolution.value.set(buf.w, buf.h);
+    });
+
+    const clock = new THREE.Clock();
+    const spinSpeed = 0.3;
+
+    function animate() {
+      requestAnimationFrame(animate);
+
+      const angle = clock.getElapsedTime() * spinSpeed;
+      for (const cube of cubes) {
+        cube.rotation.y = angle;
+      }
+
+      controls.update();
+
+      scene.overrideMaterial = normalMaterial;
+      renderer.setRenderTarget(normalTarget);
+      renderer.clear();
+      renderer.render(scene, camera);
+
+      scene.overrideMaterial = null;
+      renderer.setRenderTarget(edgeTarget);
+      renderer.clear();
+      renderer.render(edgeScene, orthoCam);
+
+      renderer.setRenderTarget(lineOnlyTarget);
+      renderer.clear();
+      renderer.render(lineScene, orthoCam);
+
+      renderer.setRenderTarget(null);
+      composer.render();
+    }
+
+    animate();
+  </script>
+</body>
+</html>
